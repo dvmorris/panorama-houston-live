@@ -878,6 +878,7 @@ async function mountPanoramaEraSession({
     neatline: eraManifest.panoramaNeatline,
     vignettes: eraManifest.vignettes,
     geoBounds: eraManifest.geoBounds || null,
+    corridorPxTraces: eraManifest.corridorPxTraces || null,
   });
 
   const initialViewMode =

@@ -138,6 +138,7 @@ export function createRibbonCanvasController({
   neatline = null,
   vignettes = null,
   geoBounds = null,
+  corridorPxTraces = null,
 }) {
   const ctx = canvasEl.getContext("2d");
   let hoveredBuildingId = null;
@@ -177,7 +178,7 @@ export function createRibbonCanvasController({
     // 1. Optional `Street Grid` Lens: Perspective-locked street polylines + era-truthful bayous
     if (filterState.streetGrid && bIndex) {
       const streets = bIndex.getStreets();
-      const labelBuckets = new Set();
+      const placedStreetLabels = [];
 
       for (let i = 0; i < streets.length; i++) {
         const st = streets[i];
@@ -219,7 +220,7 @@ export function createRibbonCanvasController({
         ctx.restore();
 
         // Render clean angled gutter street label along the visible viewport segment of the polyline.
-        // Skip unnamed cross-streets BEFORE computing anchors or claiming `labelBuckets` cells.
+        // Skip unnamed cross-streets BEFORE computing anchors or claiming screen-space boxes.
         const labelTxt = formatStreetDisplayLabel(st, {
           mode: "arrow",
           showModern: osdZoom >= 4.2,
@@ -234,14 +235,25 @@ export function createRibbonCanvasController({
             height: h,
           });
           if (anchor) {
-            const cellKey = `${Math.floor(anchor.x / 155)}_${Math.floor(anchor.y / 85)}`;
-            if (isHov || !labelBuckets.has(cellKey)) {
-              labelBuckets.add(cellKey);
-              ctx.save();
+            ctx.save();
+            ctx.font = "700 11px 'Plus Jakarta Sans', sans-serif";
+            const tw = ctx.measureText(labelTxt).width;
+            const halfW = tw / 2 + 7;
+            const halfH = 10.5;
+            const ca = Math.abs(Math.cos(anchor.angle));
+            const sa = Math.abs(Math.sin(anchor.angle));
+            const bx = halfW * ca + halfH * sa;
+            const by = halfW * sa + halfH * ca;
+            const box = [anchor.x - bx, anchor.y - by, anchor.x + bx, anchor.y + by];
+            const collides =
+              !isHov &&
+              placedStreetLabels.some(
+                (p) => box[0] < p[2] && box[2] > p[0] && box[1] < p[3] && box[3] > p[1]
+              );
+            if (!collides) {
+              placedStreetLabels.push(box);
               ctx.translate(anchor.x, anchor.y);
               ctx.rotate(anchor.angle);
-              ctx.font = "700 11px 'Plus Jakarta Sans', sans-serif";
-              const tw = ctx.measureText(labelTxt).width;
               ctx.fillStyle = isHov ? CORRIDOR_PALETTE.hovered : "rgba(24, 30, 38, 0.84)";
               ctx.beginPath();
               ctx.roundRect(-tw / 2 - 5, -8.5, tw + 10, 17, 4);
@@ -250,8 +262,8 @@ export function createRibbonCanvasController({
               ctx.textAlign = "center";
               ctx.textBaseline = "middle";
               ctx.fillText(labelTxt, 0, 0.5);
-              ctx.restore();
             }
+            ctx.restore();
           }
         }
       }
@@ -324,7 +336,14 @@ export function createRibbonCanvasController({
         }
         for (const corr of corridors) {
           const isHovC = corr.id === hoveredCorridorId;
-          const lines = corr.multiCoords || (corr.coords ? [corr.coords] : []);
+          const hasPxTrace =
+            corridorPxTraces &&
+            typeof corridorPxTraces === "object" &&
+            Object.hasOwn(corridorPxTraces, corr.id) &&
+            Array.isArray(corridorPxTraces[corr.id]);
+          const pxTraceLines = hasPxTrace ? corridorPxTraces[corr.id] : null;
+          if (hasPxTrace && pxTraceLines.length === 0) continue;
+          const lines = hasPxTrace ? [] : corr.multiCoords || (corr.coords ? [corr.coords] : []);
           ctx.save();
           ctx.strokeStyle = getCorridorColor(corr, isHovC);
           ctx.lineWidth = isHovC ? 4.2 : corr.category.startsWith("waterway") ? 3.0 : 2.0;
@@ -334,44 +353,50 @@ export function createRibbonCanvasController({
           if (!isHovC && (corr.category === "rail" || corr.waterwayClass === "excavated_modern_cutoff")) {
             ctx.setLineDash([8, 6]);
           }
-          for (const ln of lines) {
-            ctx.beginPath();
-            let penDown = false;
-            let prevPx = NaN;
-            let prevPy = NaN;
-            for (let k = 0; k < ln.length; k++) {
-              const lng = ln[k][0];
-              const lat = ln[k][1];
-              if (
-                hasGeoBounds &&
-                (lng < geoBounds[0] - gbPadLng ||
-                  lng > geoBounds[2] + gbPadLng ||
-                  lat < geoBounds[1] - gbPadLat ||
-                  lat > geoBounds[3] + gbPadLat)
-              ) {
-                penDown = false;
-                continue;
-              }
-              const [px, py] = xform.lngLatToImagePx(lng, lat);
-              if (!Number.isFinite(px) || !Number.isFinite(py)) {
-                penDown = false;
-                continue;
-              }
-              if (penDown && Math.hypot(px - prevPx, py - prevPy) > maxJumpPx) {
-                penDown = false;
-              }
-              const sx = offsetX + px * scale;
-              const sy = offsetY + py * scale;
-              if (!penDown) {
-                ctx.moveTo(sx, sy);
-                penDown = true;
-              } else {
-                ctx.lineTo(sx, sy);
-              }
-              prevPx = px;
-              prevPy = py;
+          if (hasPxTrace) {
+            for (const pxLine of pxTraceLines) {
+              strokeProjectedPath(ctx, pxLine, scale, offsetX, offsetY);
             }
-            ctx.stroke();
+          } else {
+            for (const ln of lines) {
+              ctx.beginPath();
+              let penDown = false;
+              let prevPx = NaN;
+              let prevPy = NaN;
+              for (let k = 0; k < ln.length; k++) {
+                const lng = ln[k][0];
+                const lat = ln[k][1];
+                if (
+                  hasGeoBounds &&
+                  (lng < geoBounds[0] - gbPadLng ||
+                    lng > geoBounds[2] + gbPadLng ||
+                    lat < geoBounds[1] - gbPadLat ||
+                    lat > geoBounds[3] + gbPadLat)
+                ) {
+                  penDown = false;
+                  continue;
+                }
+                const [px, py] = xform.lngLatToImagePx(lng, lat);
+                if (!Number.isFinite(px) || !Number.isFinite(py)) {
+                  penDown = false;
+                  continue;
+                }
+                if (penDown && Math.hypot(px - prevPx, py - prevPy) > maxJumpPx) {
+                  penDown = false;
+                }
+                const sx = offsetX + px * scale;
+                const sy = offsetY + py * scale;
+                if (!penDown) {
+                  ctx.moveTo(sx, sy);
+                  penDown = true;
+                } else {
+                  ctx.lineTo(sx, sy);
+                }
+                prevPx = px;
+                prevPy = py;
+              }
+              ctx.stroke();
+            }
           }
           ctx.restore();
         }
